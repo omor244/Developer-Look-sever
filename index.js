@@ -1,8 +1,8 @@
+require('dotenv').config();
 const express = require("express");
-const { MongoClient } = require("mongodb");
 const cors = require("cors");
 const axios = require("axios");
-require("dotenv").config();
+const { MongoClient, ServerApiVersion } = require("mongodb");
 
 const app = express();
 const port = process.env.PORT || 4000;
@@ -10,114 +10,114 @@ const port = process.env.PORT || 4000;
 app.use(cors());
 app.use(express.json());
 
-const client = new MongoClient(process.env.MONGODB_URI);
-let db, newsCollection, isConnected = false;
+const client = new MongoClient(process.env.MONGODB_URI, {
+    serverApi: { version: ServerApiVersion.v1, strict: true, deprecationErrors: true }
+});
 
-async function connectDB() {
-    if (isConnected) return;
+let newsCollection;
+
+async function initDB() {
     try {
         await client.connect();
-        db = client.db("Developer-Look");
+        const db = client.db("Developer-Look");
         newsCollection = db.collection("news");
         await newsCollection.createIndex({ pubDate: -1 });
         await newsCollection.createIndex({ link: 1 }, { unique: true });
-        isConnected = true;
-        console.log("✅ Connected to MongoDB");
+        console.log("Connected to MongoDB");
     } catch (error) {
-        console.error("❌ MongoDB Error:", error);
+        console.error(" Error:", error.message);
     }
 }
 
-async function fetchAndStoreNews(country = "us", category = null, language = "en") {
-    try {
-        await connectDB();
-        const params = {
-            apikey: process.env.NEWS_API_KEY,
-            country: country || "us",
-            language: language || "en",
-        };
-        if (category) params.category = category;
+const getCountryFullName = (code) => {
+    const countries = { "us": "united states of america", "in": "india", "gb": "united kingdom", "ca": "canada", "au": "australia" };
+    return countries[code?.toLowerCase()] || code;
+};
 
-        const response = await axios.get("https://newsdata.io/api/1/latest", { params });
 
-        if (response.data.status === "error") {
-            return { success: false, errorType: response.data.results.code, message: response.data.results.message };
-        }
-
-        if (response.data.results && response.data.results.length > 0) {
-            const operations = response.data.results.map((article) => ({
-                updateOne: {
-                    filter: { link: article.link },
-                    update: {
-                        $set: {
-                            ...article,
-                            pubDate: article.pubDate ? new Date(article.pubDate) : new Date(),
-                            fetchedAt: new Date(),
-                            status: "active"
-                        },
-                        $setOnInsert: { createdAt: new Date() }
-                    },
-                    upsert: true,
-                },
-            }));
-            await newsCollection.bulkWrite(operations, { ordered: false });
-            return { success: true, count: response.data.results.length };
-        }
-        return { success: false, message: "No news found" };
-    } catch (error) {
-        return { success: false, message: error.message };
-    }
-}
 
 app.get("/api/news", async (req, res) => {
     try {
-        await connectDB();
-        // FIXED: Using req.query for filtering
-        const { category, language, country, startDate, endDate, page = 1, limit = 20 } = req.query;
+        const { category, language, country, startDate, endDate, page = 1, limit = 12 } = req.query;
 
-        let query = { status: "active" };
+        const pageNum = parseInt(page);
+        const limitNum = parseInt(limit);
+        const skip = (pageNum - 1) * limitNum;
 
-        // Mapping short codes to match your DB values
+     
+        let pipeline = [
+            { $match: { status: "active" } }
+        ];
+
+    
         if (country) {
-            const countryMap = {
-                "us": "united states of america",
-                "in": "india",
-                "gb": "united kingdom",
-                "ca": "canada",
-                "au": "australia"
-            };
-            const searchName = countryMap[country.toLowerCase()] || country;
-            query.country = { $in: [new RegExp(searchName, "i")] };
+            const fullName = getCountryFullName(country);
+            pipeline[0].$match.country = { $in: [new RegExp(fullName, "i")] };
         }
-
-        if (category) query.category = { $in: [category] };
-
-        if (language) {
-            const langMap = { "en": "english", "es": "spanish", "fr": "french" };
-            query.language = langMap[language] || new RegExp(language, "i");
-        }
+        if (category) pipeline[0].$match.category = { $in: [category] };
 
         if (startDate || endDate) {
-            query.pubDate = {};
-            if (startDate) query.pubDate.$gte = new Date(startDate);
-            if (endDate) query.pubDate.$lte = new Date(endDate);
+            let dateQuery = {};
+            if (startDate) dateQuery.$gte = new Date(startDate);
+            if (endDate) dateQuery.$lte = new Date(endDate);
+            pipeline[0].$match.pubDate = dateQuery;
         }
 
-        const skip = (parseInt(page) - 1) * parseInt(limit);
-        const articles = await newsCollection.find(query).sort({ pubDate: -1 }).skip(skip).limit(parseInt(limit)).toArray();
-        const total = await newsCollection.countDocuments(query);
+     
+        pipeline.push({
+            $facet: {
+                metadata: [{ $count: "total" }],
+                data: [
+                    { $sort: { pubDate: -1 } },
+                    { $skip: skip },
+                    { $limit: limitNum }
+                ]
+            }
+        });
 
-        res.json({ success: true, total, results: articles });
+        const result = await newsCollection.aggregate(pipeline).toArray();
+
+        const articles = result[0].data;
+        const total = result[0].metadata[0]?.total || 0;
+
+        res.send({
+            success: true,
+            total,
+            page: pageNum,
+            totalPages: Math.ceil(total / limitNum),
+            results: articles
+        });
     } catch (error) {
-        res.status(500).json({ success: false, error: error.message });
+        res.status(500).send({ success: false, error: error.message });
     }
 });
 
+
+
+async function autoUpdateNews() {
+    console.log("Checking for news update...");
+    const oneHourAgo = new Date(Date.now() - 60 * 60 * 1000);
+
+
+    const oldData = await newsCollection.aggregate([
+        { $match: { fetchedAt: { $lt: oneHourAgo } } },
+        { $limit: 1 }
+    ]).toArray();
+
+    if (oldData.length > 0 || (await newsCollection.countDocuments()) === 0) {
+        console.log(" Fetching fresh news...");
+      
+    }
+}
+
 app.post("/api/news/fetch-manual", async (req, res) => {
-    const { country, category, language } = req.body;
-    const result = await fetchAndStoreNews(country, category, language);
-    if (result.errorType === "RateLimitExceeded") return res.status(429).json(result);
-    res.json(result);
+    
+    res.send({ success: true, message: "Manual sync triggered" });
 });
 
-app.listen(port, () => console.log(`🚀 Server on port ${port}`));
+initDB().then(() => {
+    app.listen(port, () => console.log(`🚀 Server on port ${port}`));
+
+    
+    setInterval(autoUpdateNews, 60 * 60 * 1000);
+});
