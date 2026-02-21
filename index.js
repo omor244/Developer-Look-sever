@@ -31,26 +31,17 @@ async function connectDB() {
 async function fetchAndStoreNews(country = "us", category = null, language = "en") {
     try {
         await connectDB();
-
         const params = {
             apikey: process.env.NEWS_API_KEY,
             country: country || "us",
             language: language || "en",
         };
-
-        if (category && category !== "") params.category = category;
-
-        console.log(`📡 External Fetch: ${country} | ${category || 'all'} | ${language}`);
+        if (category) params.category = category;
 
         const response = await axios.get("https://newsdata.io/api/1/latest", { params });
 
-        // If API returns an error status in the body (common with NewsData)
         if (response.data.status === "error") {
-            return {
-                success: false,
-                errorType: response.data.results.code, // e.g., 'RateLimitExceeded'
-                message: response.data.results.message
-            };
+            return { success: false, errorType: response.data.results.code, message: response.data.results.message };
         }
 
         if (response.data.results && response.data.results.length > 0) {
@@ -69,35 +60,42 @@ async function fetchAndStoreNews(country = "us", category = null, language = "en
                     upsert: true,
                 },
             }));
-
-            const result = await newsCollection.bulkWrite(operations, { ordered: false });
+            await newsCollection.bulkWrite(operations, { ordered: false });
             return { success: true, count: response.data.results.length };
-        } else {
-            return { success: false, message: "No new articles found" };
         }
+        return { success: false, message: "No news found" };
     } catch (error) {
-        // Handle Axios specific errors (like 429 Too Many Requests)
-        const apiError = error.response?.data?.results || {};
-        console.error("❌ API Fetch Error:", apiError.message || error.message);
-
-        return {
-            success: false,
-            errorType: apiError.code || "FETCH_ERROR",
-            message: apiError.message || error.message
-        };
+        return { success: false, message: error.message };
     }
 }
 
 app.get("/api/news", async (req, res) => {
     try {
         await connectDB();
+        // FIXED: Using req.query for filtering
         const { category, language, country, startDate, endDate, page = 1, limit = 20 } = req.query;
 
         let query = { status: "active" };
 
-        if (country) query.country = { $in: [country] };
+        // Mapping short codes to match your DB values
+        if (country) {
+            const countryMap = {
+                "us": "united states of america",
+                "in": "india",
+                "gb": "united kingdom",
+                "ca": "canada",
+                "au": "australia"
+            };
+            const searchName = countryMap[country.toLowerCase()] || country;
+            query.country = { $in: [new RegExp(searchName, "i")] };
+        }
+
         if (category) query.category = { $in: [category] };
-        if (language) query.language = language;
+
+        if (language) {
+            const langMap = { "en": "english", "es": "spanish", "fr": "french" };
+            query.language = langMap[language] || new RegExp(language, "i");
+        }
 
         if (startDate || endDate) {
             query.pubDate = {};
@@ -106,14 +104,7 @@ app.get("/api/news", async (req, res) => {
         }
 
         const skip = (parseInt(page) - 1) * parseInt(limit);
-
-        const articles = await newsCollection
-            .find(query)
-            .sort({ pubDate: -1 })
-            .skip(skip)
-            .limit(parseInt(limit))
-            .toArray();
-
+        const articles = await newsCollection.find(query).sort({ pubDate: -1 }).skip(skip).limit(parseInt(limit)).toArray();
         const total = await newsCollection.countDocuments(query);
 
         res.json({ success: true, total, results: articles });
@@ -125,12 +116,7 @@ app.get("/api/news", async (req, res) => {
 app.post("/api/news/fetch-manual", async (req, res) => {
     const { country, category, language } = req.body;
     const result = await fetchAndStoreNews(country, category, language);
-
-    // If it's a rate limit error, send a 429 status so the frontend stops calling
-    if (result.errorType === "RateLimitExceeded") {
-        return res.status(429).json(result);
-    }
-
+    if (result.errorType === "RateLimitExceeded") return res.status(429).json(result);
     res.json(result);
 });
 
